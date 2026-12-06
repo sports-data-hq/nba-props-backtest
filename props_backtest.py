@@ -9,8 +9,12 @@
     # One idea across the whole league: points overs for road underdogs.
     python props_backtest.py idea --market player_points --side over --home-away away --role underdog --since 2024-10-01
 
-Credits: search 1, each page of history 10, one backtest 25. All of it fits in
-the free 500 credits a month.
+    # How the line moved from open to close, and what followed. --trace shows the
+    # biggest moves book by book (10 credits each).
+    python props_backtest.py movement "Jalen Brunson" --market player_points --since 2025-10-01 --trace 2
+
+Credits: search 1, history 10 for every 25 games played, one backtest 25, one
+movement trace 10. All of it fits in the free 500 credits a month.
 """
 import argparse
 
@@ -69,6 +73,33 @@ def run_idea(client, args):
     print("  A past hit rate is a description of the sample, not a forecast.")
 
 
+def tminus(minutes):
+    """Minutes before the scheduled start as T-90m; a capture after it (late tip) as T+6m."""
+    return f"T-{minutes:.0f}m" if minutes >= 0 else f"T+{-minutes:.0f}m"
+
+
+def run_movement(client, args):
+    player, df = player_history(client, args.name, args.market, args.since)
+    graded = df[df["result"].isin(["over", "under"]) & df["open_line"].notna()].copy()
+    if graded.empty:
+        raise SystemExit("No graded lines with an opening line in that range.")
+    graded["move"] = graded["line"] - graded["open_line"]
+    graded["bucket"] = pd.cut(graded["move"], [-99, -0.5, 0.49, 99], labels=["moved down", "flat", "moved up"])
+    print(f"{player['name']} {args.market}, {len(graded)} graded games since {args.since}: opening vs closing line")
+    print(f"  {'':<11}{'games':>6}{'avg move':>10}{'over at close':>15}{'over the open':>15}{'actual - close':>16}")
+    for name, g in graded.groupby("bucket", observed=True):
+        print(f"  {name:<11}{len(g):>6}{g['move'].mean():>+10.1f}{(g['result'] == 'over').mean():>15.1%}"
+              f"{(g['actual'] > g['open_line']).mean():>15.1%}{(g['actual'] - g['line']).mean():>+16.1f}")
+    print("  Small samples: one player's season says little on its own. Use idea mode for league-wide tests.")
+    for _, row in graded.reindex(graded["move"].abs().sort_values(ascending=False).index).head(args.trace).iterrows():
+        m = client.call("get_prop_movement", {"game_id": row["game_id"], "player_id": player["player_id"], "market": args.market})
+        print(f"\n  {row['game_date']}: open {row['open_line']} -> close {row['line']}, scored {row['actual']:.0f} ({row['result']})")
+        for b in m["books"]:
+            first, last = b["snapshots"][0], b["snapshots"][-1]
+            print(f"    {b['bookmaker']:<13} {first['line']:>5} at {tminus(first['minutes_before_scheduled_start']):<7}"
+                  f" ->  {last['line']:>5} at {tminus(last['minutes_before_scheduled_start']):<7} ({b['line_change']:+g})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -82,10 +113,15 @@ def main():
     i.add_argument("--home-away", choices=["home", "away"])
     i.add_argument("--role", choices=["favorite", "underdog"])
     i.add_argument("--since", default="2024-10-01")
+    m = sub.add_parser("movement")
+    m.add_argument("name")
+    m.add_argument("--market", default="player_points")
+    m.add_argument("--since", default="2025-10-01")
+    m.add_argument("--trace", type=int, default=0, help="book-by-book timeline for the N biggest moves (10 credits each)")
     args = ap.parse_args()
 
     client = Client()
-    run_player(client, args) if args.mode == "player" else run_idea(client, args)
+    {"player": run_player, "idea": run_idea, "movement": run_movement}[args.mode](client, args)
     print("credits left:", client.last_credits_remaining)
 
 
